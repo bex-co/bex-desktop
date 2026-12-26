@@ -26,7 +26,10 @@ use futures::{
     future::BoxFuture,
     stream::BoxStream,
 };
-use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, FutureExt as _, Global, Task, TaskExt, WeakEntity,
+    actions,
+};
 use http_client::{HttpClient, HttpClientWithUrl, http, read_proxy_from_env};
 use parking_lot::{Mutex, RwLock};
 use postage::watch;
@@ -87,6 +90,8 @@ pub static ZED_ALWAYS_ACTIVE: LazyLock<bool> =
 pub const INITIAL_RECONNECTION_DELAY: Duration = Duration::from_millis(500);
 pub const MAX_RECONNECTION_DELAY: Duration = Duration::from_secs(30);
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long signing out waits for each server it asks to end the session.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 actions!(
     client,
@@ -1778,16 +1783,51 @@ impl Client {
     }
 
     pub async fn sign_out(self: &Arc<Self>, cx: &AsyncApp) {
-        self.state.write().credentials = None;
+        let credentials = self.state.write().credentials.take();
         self.cloud_client.clear_credentials();
         self.disconnect(cx);
 
-        if self.has_credentials(cx).await {
+        let stored_credentials = self.credentials_provider.read_credentials(cx).await;
+        if stored_credentials.is_some() {
             self.credentials_provider
                 .delete_credentials(cx)
                 .await
                 .log_err();
         }
+
+        if let Some(credentials) = credentials.or(stored_credentials) {
+            self.revoke_session(credentials.access_token, cx).detach();
+        }
+    }
+
+    /// Ends the session at the server, so its token stops working everywhere.
+    /// This machine is signed out by now, whatever the server answers.
+    fn revoke_session(&self, access_token: String, cx: &AsyncApp) -> Task<()> {
+        let http: Arc<dyn HttpClient> = self.http.clone();
+        let server_url = cx.update(|cx| ClientSettings::get_global(cx).server_url.clone());
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let revoked = bex_auth::revoke_at_api(http.clone(), &server_url, &access_token)
+                .with_timeout(REVOKE_TIMEOUT, &executor)
+                .await
+                .map_err(anyhow::Error::from)
+                .flatten();
+            let Err(error) = revoked else {
+                return;
+            };
+            log::info!("sign out: {error:#}; revoking the token at the issuer");
+
+            async {
+                let config = bex_auth::OidcConfig::from_env(&server_url)?;
+                bex_auth::revoke_at_issuer(http, &config, &access_token).await
+            }
+            .with_timeout(REVOKE_TIMEOUT, &executor)
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .context("the server was not told about the sign-out")
+            .log_err();
+        })
     }
 
     /// Requests a sign out to be performed asynchronously.
@@ -2093,7 +2133,7 @@ mod tests {
     use crate::test::{FakeServer, parse_authorization_header};
 
     use clock::FakeSystemClock;
-    use gpui::{AppContext as _, BackgroundExecutor, TestAppContext};
+    use gpui::{BackgroundExecutor, TestAppContext};
     use http_client::FakeHttpClient;
     use parking_lot::Mutex;
     use proto::TypedEnvelope;
@@ -2369,6 +2409,75 @@ mod tests {
             format!("{error:#}"),
             "failed to validate credentials: boom: connection reset by peer"
         );
+    }
+
+    #[gpui::test]
+    async fn test_sign_out_ends_the_session_at_the_server(cx: &mut TestAppContext) {
+        init_test(cx);
+        const API: &str = "https://api.bex.co/v1/oauth/revoke Bearer token ";
+        const ISSUER: &str = "https://oauth.bex.co/oauth2/revoke  \
+            token=token&token_type_hint=access_token&client_id=bex-desktop";
+
+        // The status the bex API answers with, or `None` when it never answers.
+        for (api_status, expected_requests) in [
+            (Some(204), vec![API]),
+            (Some(400), vec![API, ISSUER]),
+            (None, vec![API, ISSUER]),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let http_client = FakeHttpClient::create({
+                let requests = requests.clone();
+                move |mut request| {
+                    let requests = requests.clone();
+                    async move {
+                        let mut body = String::new();
+                        request.body_mut().read_to_string(&mut body).await?;
+                        let authorization = request
+                            .headers()
+                            .get("Authorization")
+                            .map_or("", |value| value.to_str().unwrap());
+                        requests
+                            .lock()
+                            .push(format!("{} {authorization} {body}", request.uri()));
+                        let status = if request.uri().path() == "/v1/oauth/revoke" {
+                            match api_status {
+                                Some(status) => status,
+                                None => future::pending().await,
+                            }
+                        } else {
+                            200
+                        };
+                        Ok(http_client::Response::builder()
+                            .status(status)
+                            .body("".into())
+                            .unwrap())
+                    }
+                }
+            });
+            let client =
+                cx.update(|cx| Client::new(Arc::new(FakeSystemClock::new()), http_client, cx));
+            client.override_authenticate(move |cx| {
+                cx.background_spawn(async move {
+                    Ok(Credentials {
+                        user_id: 1,
+                        access_token: "token".into(),
+                    })
+                })
+            });
+            client.sign_in(false, &cx.to_async()).await.unwrap();
+            requests.lock().clear();
+
+            // Signing out is over before any server has answered.
+            client.sign_out(&cx.to_async()).await;
+            assert!(client.status().borrow().is_signed_out());
+            assert_eq!(client.access_token(), None);
+            assert!(requests.lock().is_empty());
+
+            cx.executor().run_until_parked();
+            cx.executor().advance_clock(REVOKE_TIMEOUT);
+            cx.executor().run_until_parked();
+            assert_eq!(*requests.lock(), expected_requests);
+        }
     }
 
     #[gpui::test(iterations = 10)]
