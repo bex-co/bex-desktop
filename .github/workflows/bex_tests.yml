@@ -1,0 +1,53 @@
+# Generated from xtask::workflows::bex_tests
+# Rebuild with `cargo xtask workflows`.
+name: bex_tests
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  CARGO_INCREMENTAL: '0'
+on:
+  pull_request: {}
+  push:
+    branches:
+    - main
+permissions:
+  contents: read
+jobs:
+  check_and_test:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        persist-credentials: false
+    - name: steps::setup_cargo_config
+      run: |
+        mkdir -p ./../.cargo
+        cp ./.cargo/ci-config.toml ./../.cargo/config.toml
+    - name: bex_tests::check_and_test::cache_rust_dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-on-failure: true
+    - name: steps::setup_linux
+      run: ./script/linux
+    - name: steps::cargo_install_nextest
+      uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+      with:
+        tool: nextest
+    - name: bex_tests::check_and_test::cargo_check
+      run: cargo check --locked -p bex_auth -p client
+    - name: bex_tests::check_and_test::clippy
+      run: ./script/clippy -p bex_auth -p client
+    - name: bex_tests::check_and_test::cargo_nextest
+      run: cargo nextest run --locked --no-fail-fast -p bex_auth -p client
+    timeout-minutes: 60
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'main' && github.sha || 'anysha' }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -euxo pipefail {0}
