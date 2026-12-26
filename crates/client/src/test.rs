@@ -8,11 +8,14 @@ use cloud_api_client::{
 use cloud_llm_client::{CurrentUsage, UsageData, UsageLimit};
 use futures::{StreamExt, stream::BoxStream};
 use gpui::{AppContext as _, TestAppContext};
-use http_client::{AsyncBody, Method, Request, http};
+use http_client::{AsyncBody, Method, Request, Response, http};
 use parking_lot::Mutex;
 use rpc::{ConnectionId, Peer, Receipt, TypedEnvelope, proto};
 
 use crate::{Client, Connection, Credentials, EstablishConnectionError};
+
+const OIDC_DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
+const OIDC_USERINFO_PATH: &str = "/userinfo";
 
 pub struct FakeServer {
     peer: Arc<Peer>,
@@ -71,6 +74,12 @@ impl FakeServer {
                                     .into(),
                                 )
                                 .unwrap())
+                        }
+                        (&Method::GET, OIDC_DISCOVERY_PATH | OIDC_USERINFO_PATH) => {
+                            let access_token = state.lock().access_token.to_string();
+                            Ok(respond_as_oidc_provider(&req, |token| {
+                                token == access_token
+                            }))
                         }
                         _ => old_handler(req).await,
                     }
@@ -232,6 +241,43 @@ pub fn parse_authorization_header(req: &Request<AsyncBody>) -> Option<Credential
         user_id,
         access_token: access_token.to_string(),
     })
+}
+
+/// Answers as the OpenID provider that `Client` asks whether a token still
+/// works: first for its discovery document, then for the token's `userinfo`.
+pub fn respond_as_oidc_provider(
+    request: &Request<AsyncBody>,
+    is_valid_token: impl FnOnce(&str) -> bool,
+) -> Response<AsyncBody> {
+    let (status, body) = match request.uri().path() {
+        OIDC_DISCOVERY_PATH => (
+            200,
+            serde_json::json!({
+                "authorization_endpoint": "https://oauth.bex.co/oauth2/auth",
+                "token_endpoint": "https://oauth.bex.co/oauth2/token",
+                "userinfo_endpoint": format!("https://oauth.bex.co{OIDC_USERINFO_PATH}"),
+            })
+            .to_string(),
+        ),
+        OIDC_USERINFO_PATH => {
+            let is_valid = request
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| header.strip_prefix("Bearer "))
+                .is_some_and(is_valid_token);
+            if is_valid {
+                (200, serde_json::json!({ "sub": "user" }).to_string())
+            } else {
+                (401, String::new())
+            }
+        }
+        _ => (404, String::new()),
+    };
+    Response::builder()
+        .status(status)
+        .body(body.into())
+        .unwrap()
 }
 
 pub fn make_get_authenticated_user_response(

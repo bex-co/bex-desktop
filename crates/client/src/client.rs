@@ -2090,7 +2090,7 @@ pub fn parse_zed_link(link: &str, cx: &App) -> Option<ZedLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test::{FakeServer, parse_authorization_header};
+    use crate::test::{FakeServer, respond_as_oidc_provider};
 
     use clock::FakeSystemClock;
     use gpui::{AppContext as _, BackgroundExecutor, TestAppContext};
@@ -2183,11 +2183,8 @@ mod tests {
         // Restore the ability to authenticate.
         http_client
             .as_fake()
-            .replace_handler(|_, _request| async move {
-                Ok(http_client::Response::builder()
-                    .status(200)
-                    .body("".into())
-                    .unwrap())
+            .replace_handler(|_, request| async move {
+                Ok(respond_as_oidc_provider(&request, |_| true))
             });
         cx.executor().advance_clock(Duration::from_secs(10));
         while !matches!(status.next().await, Some(Status::Connected { .. })) {}
@@ -2267,11 +2264,8 @@ mod tests {
     async fn test_reauthenticate_only_if_unauthorized(cx: &mut TestAppContext) {
         init_test(cx);
         let auth_count = Arc::new(Mutex::new(0));
-        let http_client = FakeHttpClient::create(|_request| async move {
-            Ok(http_client::Response::builder()
-                .status(200)
-                .body("".into())
-                .unwrap())
+        let http_client = FakeHttpClient::create(|request| async move {
+            Ok(respond_as_oidc_provider(&request, |_| true))
         });
         let client =
             cx.update(|cx| Client::new(Arc::new(FakeSystemClock::new()), http_client.clone(), cx));
@@ -2314,18 +2308,7 @@ mod tests {
         http_client
             .as_fake()
             .replace_handler(|_, request| async move {
-                let credentials = parse_authorization_header(&request).unwrap();
-                if credentials.access_token == "2" {
-                    Ok(http_client::Response::builder()
-                        .status(200)
-                        .body("".into())
-                        .unwrap())
-                } else {
-                    Ok(http_client::Response::builder()
-                        .status(401)
-                        .body("".into())
-                        .unwrap())
-                }
+                Ok(respond_as_oidc_provider(&request, |token| token == "2"))
             });
         let credentials = client.sign_in(false, &cx.to_async()).await.unwrap();
         assert_eq!(*auth_count.lock(), 2);
@@ -2367,7 +2350,7 @@ mod tests {
 
         assert_eq!(
             format!("{error:#}"),
-            "failed to validate credentials: boom: connection reset by peer"
+            "failed to validate credentials: OIDC discovery request failed: boom: connection reset by peer"
         );
     }
 
