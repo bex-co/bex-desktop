@@ -27,7 +27,7 @@ use base64::prelude::*;
 use futures::AsyncReadExt as _;
 use http_client::{
     AsyncBody, HttpClient,
-    http::{Method, Request},
+    http::{Method, Request, StatusCode},
 };
 use oauth_callback_server::start_oauth_callback_server;
 use rand::RngCore as _;
@@ -101,13 +101,16 @@ fn default_issuer(server_url: &str) -> String {
 /// (`https://bex.co` -> `https://api.bex.co/mcp/cloud-agents`). `BEX_API_URL`
 /// overrides the API base for staging and local stacks.
 pub fn cloud_agents_mcp_url(server_url: &str) -> Result<Url> {
+    api_url(server_url, "/mcp/cloud-agents")
+}
+
+fn api_url(server_url: &str, path: &str) -> Result<Url> {
     let base = match std::env::var("BEX_API_URL") {
         Ok(base) => base,
         Err(_) => default_api_url(server_url)?,
     };
     let base = Url::parse(&base).context("invalid BEX_API_URL / server_url")?;
-    base.join("/mcp/cloud-agents")
-        .context("invalid bex API URL")
+    base.join(path).context("invalid bex API URL")
 }
 
 fn default_api_url(server_url: &str) -> Result<String> {
@@ -244,6 +247,63 @@ pub async fn validate_token(
         401 | 403 => Ok(false),
         other => bail!("userinfo returned unexpected status {other}"),
     }
+}
+
+/// End the session of `access_token` through the bex API, which stops accepting
+/// the token at once and records the sign-out. The API answers only a token that
+/// still works; [`revoke_at_issuer`] covers the rest.
+pub async fn revoke_at_api(
+    http: Arc<dyn HttpClient>,
+    server_url: &str,
+    access_token: &str,
+) -> Result<()> {
+    let url = api_url(server_url, "/v1/oauth/revoke")?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(url.as_str())
+        .header("Authorization", format!("Bearer {access_token}"))
+        .body(AsyncBody::default())?;
+    let response = http
+        .send(request)
+        .await
+        .context("bex API revocation request failed")?;
+    if response.status() != StatusCode::NO_CONTENT {
+        bail!("bex API revocation returned status {}", response.status());
+    }
+    Ok(())
+}
+
+/// End the session of `access_token` at the issuer itself (RFC 7009).
+///
+/// The refresh token is not kept after sign-in, so this sends the access token.
+/// Hydra ends the whole grant for either one, even when the access token has
+/// already expired.
+pub async fn revoke_at_issuer(
+    http: Arc<dyn HttpClient>,
+    config: &OidcConfig,
+    access_token: &str,
+) -> Result<()> {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", access_token)
+        .append_pair("token_type_hint", "access_token")
+        .append_pair("client_id", &config.client_id)
+        .finish();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "{}/oauth2/revoke",
+            config.issuer.as_str().trim_end_matches('/')
+        ))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(AsyncBody::from(body.into_bytes()))?;
+    let response = http
+        .send(request)
+        .await
+        .context("issuer revocation request failed")?;
+    if response.status() != StatusCode::OK {
+        bail!("issuer revocation returned status {}", response.status());
+    }
+    Ok(())
 }
 
 /// Fetch the signed-in user's profile from the provider's `userinfo` endpoint.
